@@ -1,5 +1,5 @@
 class NDgoConverter {
-  
+
   // ==========================================
   // ၁။ NDgo စာသား -> JSON String သို့ ပြောင်းခြင်း
   // ==========================================
@@ -8,58 +8,126 @@ class NDgoConverter {
     return JSON.stringify(jsObj, null, pretty ? 2 : 0);
   }
 
-  // NDgo စာသား -> JS Object သို့ ပြောင်းလဲပေးသည့် Parser
+  // NDgo စာသား -> JS Object သို့ ပြောင်းလဲပေးသည့် Parser (v2)
   static ndgoToObj(text) {
     const result = {};
-    const lines = text.split('\n');
+    const lines = String(text || '').split(/\r?\n/);
     let currentGroupPath = [];
+    let pendingList = null; // { path, key, items }
 
-    for (let line of lines) {
-      line = line.trim();
+    const flushPendingList = () => {
+      if (!pendingList) return;
+      this._setValue(result, pendingList.path, pendingList.key, pendingList.items);
+      pendingList = null;
+    };
+
+    for (let rawLine of lines) {
+      const line = rawLine.trim();
 
       // Comment သို့မဟုတ် လိုင်းအလွတ်များကို ကျော်မည်
-      if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+      if (!line || line.startsWith('#') || line.startsWith('//')) {
+        continue;
+      }
+
+      // Multi-line list item: "- value"
+      if (/^-\s+/.test(line) && pendingList) {
+        const itemRaw = line.replace(/^-\s+/, '').trim();
+        pendingList.items.push(this._parseValue(itemRaw));
+        continue;
+      }
+
+      // List မဟုတ်သော line ရောက်လျှင် pending list ကို သိမ်းမည်
+      flushPendingList();
 
       // Group / Sub group ဖန်တီးခြင်း
       if (line.startsWith('create group =') || line.startsWith('create sub group =')) {
-        const pathStr = line.split('=')[1].trim();
-        const parts = pathStr.split('>').map(p => p.trim());
-        
+        const eqIdx = line.indexOf('=');
+        const pathStr = line.slice(eqIdx + 1).trim();
+        const parts = pathStr
+          ? this._splitOutsideQuotes(pathStr, '>').map(p => this._stripQuotes(p.trim()))
+          : [];
+
         if (line.startsWith('create group =')) {
           currentGroupPath = parts;
         } else {
           currentGroupPath = [...currentGroupPath, ...parts];
         }
 
-        this._ensurePath(result, currentGroupPath);
+        if (currentGroupPath.length > 0) {
+          this._ensurePath(result, currentGroupPath);
+        }
         continue;
       }
 
-      // set = A, B, C (List)
+      // set = A, B, C (Inline or Multi-line List) -> members
       if (line.startsWith('set =')) {
-        const values = line.split('=')[1].split(',').map(v => v.trim());
-        this._setValue(result, currentGroupPath, 'members', values);
+        const eqIdx = line.indexOf('=');
+        const rhs = line.slice(eqIdx + 1).trim();
+
+        if (!rhs) {
+          pendingList = {
+            path: [...currentGroupPath],
+            key: 'members',
+            items: []
+          };
+        } else {
+          const values = this._splitOutsideQuotes(rhs, ',')
+            .map(v => v.trim())
+            .filter(v => v !== '')
+            .map(v => this._parseValue(v));
+          this._setValue(result, currentGroupPath, 'members', values);
+        }
         continue;
       }
 
-      // Key = Value
+      // Key = Value (Inline or Multi-line List)
       if (line.includes('=')) {
-        const [key, val] = line.split('=').map(s => s.trim());
-        this._setValue(result, currentGroupPath, key, this._parseValue(val));
+        const eqIdx = line.indexOf('=');
+        const key = line.slice(0, eqIdx).trim();
+        const rawVal = line.slice(eqIdx + 1).trim();
+
+        if (!key) continue;
+
+        // Multi-line list started with "key ="
+        if (rawVal === '') {
+          pendingList = {
+            path: [...currentGroupPath],
+            key,
+            items: []
+          };
+          continue;
+        }
+
+        const commaParts = this._splitOutsideQuotes(rawVal, ',');
+        if (commaParts.length > 1) {
+          const arrVal = commaParts
+            .map(v => v.trim())
+            .filter(v => v !== '')
+            .map(v => this._parseValue(v));
+          this._setValue(result, currentGroupPath, key, arrVal);
+        } else {
+          this._setValue(result, currentGroupPath, key, this._parseValue(commaParts[0]));
+        }
       }
     }
 
+    flushPendingList();
     return result;
   }
 
   // ==========================================
-  // ၂။ JSON String -> NDgo Format သို့ ပြောင်းခြင်း
+  // ၂။ JSON String -> NDgo Format သို့ ပြောင်းခြင်း (v2)
   // ==========================================
   static jsonToNdgo(jsonInput) {
     const obj = typeof jsonInput === 'string' ? JSON.parse(jsonInput) : jsonInput;
-    let lines = ['# Converted from JSON to NDgo Format\n'];
+    const lines = ['# Converted from JSON to NDgo Format', ''];
+    const self = this;
 
     function buildNdgo(currentObj, path = []) {
+      if (!currentObj || typeof currentObj !== 'object' || Array.isArray(currentObj)) {
+        return;
+      }
+
       const keys = Object.keys(currentObj);
       const primitives = [];
       const objects = [];
@@ -80,19 +148,30 @@ class NDgoConverter {
 
       // Key-Value များနှင့် Array များ ထည့်သွင်းခြင်း
       for (const { key, val } of primitives) {
-        if (key === 'members' && Array.isArray(val)) {
-          lines.push(`set = ${val.join(', ')}`);
-        } else if (Array.isArray(val)) {
-          lines.push(`${key} = ${val.join(', ')}`);
+        const targetKey = key === 'members' ? 'set' : key;
+
+        if (Array.isArray(val)) {
+          const formattedItems = val.map(item => self._formatNdgoScalar(item));
+          const hasComplexItem = val.some(
+            item => typeof item === 'string' && (item.includes(',') || item.includes('\n'))
+          );
+
+          if (hasComplexItem || formattedItems.length > 5) {
+            lines.push(`${targetKey} =`);
+            for (const itemStr of formattedItems) {
+              lines.push(`  - ${itemStr}`);
+            }
+          } else {
+            lines.push(`${targetKey} = ${formattedItems.join(', ')}`);
+          }
         } else {
-          let displayVal = val;
-          if (val === true) displayVal = 'yes';
-          if (val === false) displayVal = 'no';
-          lines.push(`${key} = ${displayVal}`);
+          lines.push(`${targetKey} = ${self._formatNdgoScalar(val)}`);
         }
       }
 
-      if (primitives.length > 0) lines.push(''); // လိုင်းအလွတ်ခြားခြင်း
+      if (primitives.length > 0) {
+        lines.push('');
+      }
 
       // Nested Object များကို Recursive လှည့်ခြင်း
       for (const { key, val } of objects) {
@@ -101,21 +180,92 @@ class NDgoConverter {
     }
 
     buildNdgo(obj);
-    return lines.join('\n').trim();
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   }
 
   // Helper Functions
+  static _isQuoted(val) {
+    return (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    );
+  }
+
+  static _stripQuotes(val) {
+    return this._isQuoted(val) ? val.slice(1, -1) : val;
+  }
+
+  static _splitOutsideQuotes(str, delimiter) {
+    const parts = [];
+    let current = '';
+    let quoteChar = null;
+
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (quoteChar) {
+        current += ch;
+        if (ch === quoteChar) quoteChar = null;
+      } else if (ch === '"' || ch === "'") {
+        current += ch;
+        quoteChar = ch;
+      } else if (ch === delimiter) {
+        parts.push(current);
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+
+    parts.push(current);
+    return parts;
+  }
+
   static _parseValue(val) {
-    if (val.toLowerCase() === 'yes' || val.toLowerCase() === 'true') return true;
-    if (val.toLowerCase() === 'no' || val.toLowerCase() === 'false') return false;
-    if (!isNaN(val) && val !== '') return Number(val);
-    return val;
+    if (val === undefined || val === null) return null;
+    const trimmed = String(val).trim();
+    if (trimmed === '') return null;
+
+    if (this._isQuoted(trimmed)) {
+      return trimmed.slice(1, -1);
+    }
+
+    const lower = trimmed.toLowerCase();
+    if (lower === 'yes' || lower === 'true') return true;
+    if (lower === 'no' || lower === 'false') return false;
+    if (lower === 'null' || lower === 'none') return null;
+
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      return Number(trimmed);
+    }
+
+    return trimmed;
+  }
+
+  static _formatNdgoScalar(val) {
+    if (val === null || val === undefined) return 'none';
+    if (val === true) return 'yes';
+    if (val === false) return 'no';
+    if (typeof val === 'number') return String(val);
+
+    const str = String(val);
+    const lower = str.toLowerCase();
+    const needsQuotes =
+      str === '' ||
+      str.includes(',') ||
+      str.includes('\n') ||
+      str.trim() !== str ||
+      ['yes', 'no', 'true', 'false', 'null', 'none'].includes(lower) ||
+      /^-?\d+(\.\d+)?$/.test(str);
+
+    return needsQuotes ? `"${str.replace(/"/g, '\\"')}"` : str;
   }
 
   static _ensurePath(obj, path) {
     let curr = obj;
     for (const key of path) {
-      if (!curr[key]) curr[key] = {};
+      if (!curr[key] || typeof curr[key] !== 'object' || Array.isArray(curr[key])) {
+        curr[key] = {};
+      }
       curr = curr[key];
     }
   }
@@ -123,7 +273,9 @@ class NDgoConverter {
   static _setValue(obj, path, key, value) {
     let curr = obj;
     for (const p of path) {
-      if (!curr[p]) curr[p] = {};
+      if (!curr[p] || typeof curr[p] !== 'object' || Array.isArray(curr[p])) {
+        curr[p] = {};
+      }
       curr = curr[p];
     }
     curr[key] = value;
